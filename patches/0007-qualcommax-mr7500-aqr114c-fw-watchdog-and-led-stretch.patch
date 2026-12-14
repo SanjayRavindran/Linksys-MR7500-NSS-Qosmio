@@ -10,20 +10,22 @@ Add kernel patch 0986-net-phy-aquantia-fw-watchdog-and-led-stretch.patch to:
 - Monitor VEND1_GLOBAL_FW_ID (30:0x0020) and VEND1_GLOBAL_RSVD_STAT2
   heartbeat (30:0xc886) and offload aqr_firmware_reload() to
   system_unbound_wq (aqr107_fw_reload_work) with cond_resched(),
-  suspend/remove cancellation, exponential backoff (30s..300s), and
-  consecutive failure cap (AQR_FW_RELOAD_MAX_FAILS=5).
+  suspend/remove cancellation, exponential backoff (30s..300s),
+  phy_device_reset() GPIO 77 hard-reset fallback, and steady-state
+  300s retries until 60s of healthy operation resets failure backoff.
 
 ---
- ...-phy-aquantia-fw-watchdog-and-led-stretch.patch | 1095 +++++++++++++++++++++
- 1 file changed, 1095 insertions(+)
+ ...-phy-aquantia-fw-watchdog-and-led-stretch.patch | 1108 +++++++++++++++++++++
+ 1 file changed, 1 file(+)
  create mode 100644 target/linux/qualcommax/patches-6.12/0986-net-phy-aquantia-fw-watchdog-and-led-stretch.patch
 
 diff --git a/target/linux/qualcommax/patches-6.12/0986-net-phy-aquantia-fw-watchdog-and-led-stretch.patch b/target/linux/qualcommax/patches-6.12/0986-net-phy-aquantia-fw-watchdog-and-led-stretch.patch
 new file mode 100644
-index 0000000..1111111
+index 0000000000..4a769a38b8
+index 0000000000..4a769a38b8
 --- /dev/null
 +++ b/target/linux/qualcommax/patches-6.12/0986-net-phy-aquantia-fw-watchdog-and-led-stretch.patch
-@@ -0,0 +1,1095 @@
+@@ -0,0 +1,1108 @@
 +From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
 +Subject: [PATCH] net: phy: aquantia: add async FW watchdog reload and fix LED blink stretch
 +
@@ -54,8 +56,9 @@ index 0000000..1111111
 +  under CONFIG_PREEMPT_NONE and rapid cancellation in suspend/remove.
 +- Never return reload errors from aqr107_read_status() (avoids permanent
 +  PHY_ERROR/PHY_HALTED latch in phylib), apply exponential backoff
-+  (30s..300s), and cap consecutive reloads at AQR_FW_RELOAD_MAX_FAILS (5)
-+  unless sustained healthy operation (>= 60s) or interface restart occurs.
++  (30s..300s) with hardware reset GPIO fallback after soft-reset failure,
++  continuing steady-state 300s retries until sustained healthy operation
++  (>= 60s) or interface restart occurs.
 +
 +diff -uNr a/drivers/net/phy/aquantia/aquantia.h b/drivers/net/phy/aquantia/aquantia.h
 +--- a/drivers/net/phy/aquantia/aquantia.h	2026-11-20 17:35:19.263567847 +0000
@@ -111,7 +114,7 @@ index 0000000..1111111
 + struct aqr107_hw_stat {
 + 	const char *name;
 + 	int reg;
-+@@ -178,6 +190,20 @@
++@@ -178,6 +190,19 @@
 + 	u64 sgmii_stats[AQR107_SGMII_STAT_SZ];
 + 	unsigned long leds_active_low;
 + 	unsigned long leds_active_high;
@@ -128,19 +131,18 @@ index 0000000..1111111
 ++	u8 fw_reload_fails;
 ++	bool fw_hb_seen;
 ++	bool fw_loaded;
-++	bool fw_reload_disabled;
 + };
 + 
 + #if IS_REACHABLE(CONFIG_HWMON)
-+@@ -187,6 +213,7 @@
++@@ -187,6 +212,7 @@
 + #endif
 + 
 + int aqr_firmware_load(struct phy_device *phydev);
-++int aqr_firmware_reload(struct phy_device *phydev);
+++int aqr_firmware_reload(struct phy_device *phydev, bool hard_reset);
 + 
 + int aqr_phy_led_blink_set(struct phy_device *phydev, u8 index,
 + 			  unsigned long *delay_on,
-+@@ -202,6 +229,7 @@
++@@ -202,6 +228,7 @@
 + int aqr_phy_led_active_low_set(struct phy_device *phydev, int index, bool enable);
 + int aqr_phy_led_polarity_set(struct phy_device *phydev, int index,
 + 			     unsigned long modes);
@@ -306,12 +308,12 @@ index 0000000..1111111
 + 		break;
 + 	default:
 + 		/* PHY read error, propagate it to the caller */
-+@@ -382,3 +420,27 @@
++@@ -382,3 +420,43 @@
 + 
 + 	return 0;
 + }
 ++
-++int aqr_firmware_reload(struct phy_device *phydev)
+++int aqr_firmware_reload(struct phy_device *phydev, bool hard_reset)
 ++{
 ++	struct aqr107_priv *priv = phydev->priv;
 ++	int ret;
@@ -319,11 +321,27 @@ index 0000000..1111111
 ++	if (priv && atomic_read(&priv->fw_reload_abort))
 ++		return -ECANCELED;
 ++
-++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_NVR_RESET,
-++			    VEND1_GLOBAL_NVR_RESET_TRIGGER);
-++	if (ret)
-++		return ret;
-++	msleep(100);
+++	if (!hard_reset) {
+++		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1,
+++				    VEND1_GLOBAL_NVR_RESET,
+++				    VEND1_GLOBAL_NVR_RESET_TRIGGER);
+++		if (!ret) {
+++			msleep(100);
+++		} else {
+++			phydev_warn(phydev,
+++				    "AQR soft NVR reset failed (%d); asserting hardware reset GPIO\n",
+++				    ret);
+++			hard_reset = true;
+++		}
+++	}
+++
+++	if (hard_reset) {
+++		phydev_warn(phydev, "AQR asserting hardware reset GPIO\n");
+++		phy_device_reset(phydev, 1);
+++		msleep(100);
+++		phy_device_reset(phydev, 0);
+++		msleep(250);
+++	}
 ++
 ++	if (priv && atomic_read(&priv->fw_reload_abort))
 ++		return -ECANCELED;
@@ -609,7 +627,7 @@ index 0000000..1111111
 + 	irq_status = phy_read_mmd(phydev, MDIO_MMD_AN,
 + 				  MDIO_AN_TX_VEND_INT_STATUS2);
 + 	if (irq_status < 0) {
-+@@ -461,10 +492,233 @@
++@@ -461,10 +492,231 @@
 + 	return 0;
 + }
 + 
@@ -633,17 +651,8 @@ index 0000000..1111111
 ++
 ++	lockdep_assert_held(&phydev->lock);
 ++
-++	if (!priv || !priv->fw_loaded || priv->fw_reload_disabled ||
-++	    atomic_read(&priv->fw_reload_abort))
+++	if (!priv || !priv->fw_loaded || atomic_read(&priv->fw_reload_abort))
 ++		return false;
-++
-++	if (priv->fw_reload_fails >= AQR_FW_RELOAD_MAX_FAILS) {
-++		priv->fw_reload_disabled = true;
-++		phydev_err(phydev,
-++			   "AQR firmware reload cap (%u) reached; disabling automatic retries until interface restart\n",
-++			   priv->fw_reload_fails);
-++		return false;
-++	}
 ++
 ++	if (atomic_cmpxchg(&priv->fw_reloading, 0, 1) != 0)
 ++		return true;
@@ -665,14 +674,13 @@ index 0000000..1111111
 ++	struct aqr107_priv *priv = container_of(work, struct aqr107_priv,
 ++						fw_reload_work);
 ++	struct phy_device *phydev = priv->phydev;
-++	bool should_reload = false, trigger = false;
+++	bool should_reload = false, trigger = false, hard_reset;
 ++	u8 attempt;
 ++	int fw_id, hb, ret;
 ++
 ++	mutex_lock(&phydev->lock);
 ++	if (atomic_read(&priv->fw_reload_abort) || !phydev->attached_dev ||
-++	    !phy_is_started(phydev) || phydev->suspended ||
-++	    priv->fw_reload_disabled) {
+++	    !phy_is_started(phydev) || phydev->suspended) {
 ++		atomic_set(&priv->fw_reloading, 0);
 ++		mutex_unlock(&phydev->lock);
 ++		return;
@@ -700,17 +708,30 @@ index 0000000..1111111
 ++	priv->fw_healthy_since = 0;
 ++	phydev->link = 0;
 ++	attempt = priv->fw_reload_fails < U8_MAX ? priv->fw_reload_fails + 1 : U8_MAX;
+++	hard_reset = attempt >= 2;
 ++	mutex_unlock(&phydev->lock);
 ++
 ++	phydev_warn(phydev,
-++		    "AQR firmware lost or stalled; reloading (attempt %u/%u)\n",
-++		    attempt, AQR_FW_RELOAD_MAX_FAILS);
+++		    "AQR firmware lost or stalled; reloading (attempt %u%s)\n",
+++		    attempt, hard_reset ? ", hard reset" : "");
 ++
-++	ret = aqr_firmware_reload(phydev);
+++	ret = aqr_firmware_reload(phydev, hard_reset);
 ++	if (!ret && !atomic_read(&priv->fw_reload_abort))
 ++		ret = aqr_wait_reset_complete(phydev);
 ++	if (!ret && !atomic_read(&priv->fw_reload_abort))
 ++		ret = aqr_wait_fw_provisioning(phydev);
+++
+++	if (ret && !hard_reset && ret != -ECANCELED &&
+++	    !atomic_read(&priv->fw_reload_abort)) {
+++		phydev_warn(phydev,
+++			    "AQR soft reload failed (%d); retrying with hardware reset GPIO\n",
+++			    ret);
+++		ret = aqr_firmware_reload(phydev, true);
+++		if (!ret && !atomic_read(&priv->fw_reload_abort))
+++			ret = aqr_wait_reset_complete(phydev);
+++		if (!ret && !atomic_read(&priv->fw_reload_abort))
+++			ret = aqr_wait_fw_provisioning(phydev);
+++	}
 ++
 ++	mutex_lock(&phydev->lock);
 ++	if (ret == -ECANCELED || atomic_read(&priv->fw_reload_abort) ||
@@ -736,18 +757,14 @@ index 0000000..1111111
 ++		ret = genphy_c45_restart_aneg(phydev);
 ++
 ++	priv->last_reload_jiffies = jiffies ? jiffies : 1;
-++	if (priv->fw_reload_fails < U8_MAX)
+++	if (priv->fw_reload_fails < AQR_FW_RELOAD_MAX_FAILS)
 ++		priv->fw_reload_fails++;
 ++
 ++	if (ret) {
 ++		phydev_err(phydev,
-++			   "AQR firmware reload failed (%d) (attempt %u/%u)\n",
-++			   ret, priv->fw_reload_fails, AQR_FW_RELOAD_MAX_FAILS);
-++		if (priv->fw_reload_fails >= AQR_FW_RELOAD_MAX_FAILS) {
-++			priv->fw_reload_disabled = true;
-++			phydev_err(phydev,
-++				   "AQR firmware reload cap reached; disabling automatic retries until interface restart\n");
-++		}
+++			   "AQR firmware reload failed (%d) (consecutive fails %u; retrying with %us backoff)\n",
+++			   ret, priv->fw_reload_fails,
+++			   (unsigned int)(aqr107_reload_backoff_jiffies(priv->fw_reload_fails) / HZ));
 ++	} else {
 ++		hb = phy_read_mmd(phydev, MDIO_MMD_VEND1,
 ++				  VEND1_GLOBAL_RSVD_STAT2);
@@ -777,8 +794,7 @@ index 0000000..1111111
 ++	unsigned long backoff;
 ++	int fw_id, hb;
 ++
-++	if (!priv || !priv->fw_loaded || priv->fw_reload_disabled ||
-++	    atomic_read(&priv->fw_reload_abort))
+++	if (!priv || !priv->fw_loaded || atomic_read(&priv->fw_reload_abort))
 ++		return false;
 ++
 ++	if (atomic_read(&priv->fw_reloading))
@@ -843,7 +859,7 @@ index 0000000..1111111
 + 	ret = aqr_read_status(phydev);
 + 	if (ret)
 + 		return ret;
-+@@ -552,6 +806,11 @@
++@@ -552,6 +804,11 @@
 + static int aqr107_get_tunable(struct phy_device *phydev,
 + 			      struct ethtool_tunable *tuna, void *data)
 + {
@@ -855,7 +871,7 @@ index 0000000..1111111
 + 	switch (tuna->id) {
 + 	case ETHTOOL_PHY_DOWNSHIFT:
 + 		return aqr107_get_downshift(phydev, data);
-+@@ -563,6 +822,11 @@
++@@ -563,6 +820,11 @@
 + static int aqr107_set_tunable(struct phy_device *phydev,
 + 			      struct ethtool_tunable *tuna, const void *data)
 + {
@@ -867,7 +883,7 @@ index 0000000..1111111
 + 	switch (tuna->id) {
 + 	case ETHTOOL_PHY_DOWNSHIFT:
 + 		return aqr107_set_downshift(phydev, *(const u8 *)data);
-+@@ -647,8 +911,7 @@
++@@ -647,8 +909,7 @@
 + static int aqr107_config_init(struct phy_device *phydev)
 + {
 + 	struct aqr107_priv *priv = phydev->priv;
@@ -877,7 +893,7 @@ index 0000000..1111111
 + 
 + 	/* Check that the PHY interface type is compatible */
 + 	if (phydev->interface != PHY_INTERFACE_MODE_SGMII &&
-+@@ -681,24 +944,24 @@
++@@ -681,24 +942,24 @@
 + 	if (ret)
 + 		return ret;
 + 
@@ -914,7 +930,7 @@ index 0000000..1111111
 + 	return 0;
 + }
 + 
-+@@ -799,8 +1062,16 @@
++@@ -799,8 +1060,16 @@
 + 
 + static int aqr107_suspend(struct phy_device *phydev)
 + {
@@ -931,7 +947,7 @@ index 0000000..1111111
 + 	err = phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, MDIO_CTRL1,
 + 			       MDIO_CTRL1_LPOWER);
 + 	if (err)
-+@@ -811,17 +1082,42 @@
++@@ -811,17 +1080,41 @@
 + 
 + static int aqr107_resume(struct phy_device *phydev)
 + {
@@ -941,7 +957,6 @@ index 0000000..1111111
 ++	if (priv) {
 ++		atomic_set(&priv->fw_reload_abort, 0);
 ++		priv->fw_reload_fails = 0;
-++		priv->fw_reload_disabled = false;
 ++		priv->fw_stuck_cnt = 0;
 ++		priv->fw_hb_seen = false;
 ++		priv->fw_healthy_since = 0;
@@ -974,7 +989,7 @@ index 0000000..1111111
 + 	return aqr_enable_usxgmii_autoneg(phydev);
 + }
 + 
-+@@ -954,13 +1250,17 @@
++@@ -954,13 +1247,17 @@
 + 
 + static int aqr107_probe(struct phy_device *phydev)
 + {
@@ -995,7 +1010,7 @@ index 0000000..1111111
 + 	ret = aqr_firmware_load(phydev);
 + 	if (ret)
 + 		return ret;
-+@@ -968,6 +1268,19 @@
++@@ -968,6 +1265,19 @@
 + 	return aqr_hwmon_probe(phydev);
 + }
 + 
@@ -1015,7 +1030,7 @@ index 0000000..1111111
 + 
 + static struct phy_driver aqr_driver[] = {
 + {
-+@@ -1008,6 +1321,7 @@
++@@ -1008,6 +1318,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR107),
 + 	.name		= "Aquantia AQR107",
 + 	.probe		= aqr107_probe,
@@ -1023,7 +1038,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init	= aqr107_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1032,6 +1346,7 @@
++@@ -1032,6 +1343,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQCS109),
 + 	.name		= "Aquantia AQCS109",
 + 	.probe		= aqr107_probe,
@@ -1031,7 +1046,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init	= aqcs109_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1057,6 +1372,7 @@
++@@ -1057,6 +1369,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR111),
 + 	.name		= "Aquantia AQR111",
 + 	.probe		= aqr107_probe,
@@ -1039,7 +1054,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init	= aqr107_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1082,6 +1398,7 @@
++@@ -1082,6 +1395,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR111B0),
 + 	.name		= "Aquantia AQR111B0",
 + 	.probe		= aqr107_probe,
@@ -1047,7 +1062,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init	= aqr107_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1115,6 +1432,7 @@
++@@ -1115,6 +1429,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR112),
 + 	.name		= "Aquantia AQR112",
 + 	.probe		= aqr107_probe,
@@ -1055,7 +1070,7 @@ index 0000000..1111111
 + 	.config_aneg    = aqr_config_aneg_set_prot,
 + 	.config_intr	= aqr_config_intr,
 + 	.handle_interrupt = aqr_handle_interrupt,
-+@@ -1138,6 +1456,7 @@
++@@ -1138,6 +1453,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR412),
 + 	.name		= "Aquantia AQR412",
 + 	.probe		= aqr107_probe,
@@ -1063,7 +1078,7 @@ index 0000000..1111111
 + 	.config_aneg    = aqr_config_aneg_set_prot,
 + 	.config_intr	= aqr_config_intr,
 + 	.handle_interrupt = aqr_handle_interrupt,
-+@@ -1156,6 +1475,7 @@
++@@ -1156,6 +1472,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR113),
 + 	.name		= "Aquantia AQR113",
 + 	.probe          = aqr107_probe,
@@ -1071,7 +1086,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init    = aqr113c_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1180,6 +1500,7 @@
++@@ -1180,6 +1497,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR113C),
 + 	.name           = "Aquantia AQR113C",
 + 	.probe          = aqr107_probe,
@@ -1079,7 +1094,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init    = aqr113c_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1204,6 +1525,7 @@
++@@ -1204,6 +1522,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR114C),
 + 	.name           = "Aquantia AQR114C",
 + 	.probe          = aqr107_probe,
@@ -1087,7 +1102,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init    = aqr107_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1229,6 +1551,7 @@
++@@ -1229,6 +1548,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR115C),
 + 	.name           = "Aquantia AQR115C",
 + 	.probe          = aqr107_probe,
@@ -1095,7 +1110,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init    = aqr113c_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1254,6 +1577,7 @@
++@@ -1254,6 +1574,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR813),
 + 	.name		= "Aquantia AQR813",
 + 	.probe		= aqr107_probe,
@@ -1103,7 +1118,7 @@ index 0000000..1111111
 + 	.get_rate_matching = aqr107_get_rate_matching,
 + 	.config_init	= aqr107_config_init,
 + 	.config_aneg    = aqr_config_aneg,
-+@@ -1278,6 +1602,7 @@
++@@ -1278,6 +1599,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR112C),
 + 	.name		= "Aquantia AQR112C",
 + 	.probe		= aqr107_probe,
@@ -1111,7 +1126,7 @@ index 0000000..1111111
 + 	.config_aneg	= aqr_config_aneg_set_prot,
 + 	.config_intr	= aqr_config_intr,
 + 	.handle_interrupt = aqr_handle_interrupt,
-+@@ -1290,6 +1615,7 @@
++@@ -1290,6 +1612,7 @@
 + 	PHY_ID_MATCH_MODEL(PHY_ID_AQR112R),
 + 	.name		= "Aquantia AQR112R",
 + 	.probe		= aqr107_probe,

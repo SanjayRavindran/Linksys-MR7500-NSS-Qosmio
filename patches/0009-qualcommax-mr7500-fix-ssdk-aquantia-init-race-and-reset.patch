@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
+Date: Mon, 14 Dec 2026 05:10:00 +0000
+Subject: [PATCH] qualcommax: mr7500: fix SSDK aquantia init race and unsafe C45 reset
+
+Add qca-ssdk patch 003-aquantia-avoid-fw-upload-collision-and-unsafe-reset.patch
+to skip aquantia_phy_hw_init() when 30:0x0020 reads 0x0000/0xffff during boot
+firmware upload and set aquantia_phy_api_ops->phy_reset = NULL.
+
+---
+ ...a-avoid-fw-upload-collision-and-unsafe-reset.patch | 47 +++++++++++++++++++++
+ 1 file changed, 1 file(+)
+ create mode 100644 package/kernel/qca-ssdk/patches/003-aquantia-avoid-fw-upload-collision-and-unsafe-reset.patch
+
+diff --git a/package/kernel/qca-ssdk/patches/003-aquantia-avoid-fw-upload-collision-and-unsafe-reset.patch b/package/kernel/qca-ssdk/patches/003-aquantia-avoid-fw-upload-collision-and-unsafe-reset.patch
+new file mode 100644
+index 0000000000..3772bd4a79
+index 0000000000..3772bd4a79
+--- /dev/null
++++ b/package/kernel/qca-ssdk/patches/003-aquantia-avoid-fw-upload-collision-and-unsafe-reset.patch
+@@ -0,0 +1,47 @@
++From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
++Subject: [PATCH] qca-ssdk: aquantia: avoid FW upload collision and unsafe C45 reset
++
++For flashless Aquantia PHYs (such as AQR114C) whose volatile firmware is
++uploaded over MDIO by Linux's drivers/net/phy/aquantia driver:
++1. qca-ssdk's aquantia_phy_hw_init() previously ran mid-upload during boot and
++   issued C45 MDIO reads/writes while the PHY mailbox was streaming IRAM/DRAM
++   words, and/or overwrote LED/USXGMII provisioning. Skip hardware init in
++   SSDK if VEND1_GLOBAL_FW_ID (30:0x0020) reads 0x0000 or 0xffff.
++2. Leaving aquantia_phy_api_ops->phy_reset wired to qcaphy_c45_sw_reset()
++   triggers C45 soft-reset (30:0x0000 |= 0x8000), which wipes volatile PHY
++   firmware on AQR114C. Set phy_reset = NULL so SSDK returns SW_NOT_SUPPORTED.
++
++--- a/src/hsl/phy/aquantia_phy.c
+++++ b/src/hsl/phy/aquantia_phy.c
++@@ -1333,6 +1333,7 @@
++ aquantia_phy_hw_init(a_uint32_t dev_id,  a_uint32_t port_bmp)
++ {
++ 	a_uint32_t port_id = 0, phy_addr = 0, aq_phy_id = 0;
+++	a_uint16_t fw_id = 0;
++ 	struct phy_device *phydev = NULL;
++ 	sw_error_t rv = SW_OK;
++ 
++@@ -1341,6 +1342,14 @@
++ 		if (port_bmp & (0x1 << port_id))
++ 		{
++ 			phy_addr = qca_ssdk_port_to_phy_addr(dev_id, port_id);
+++			fw_id = hsl_phy_mmd_reg_read(dev_id, phy_addr, A_TRUE,
+++				AQUANTIA_MMD_GLOBAL_REGISTERS, 0x0020);
+++			if (fw_id == 0 || fw_id == 0xffff)
+++			{
+++				SSDK_INFO("aquantia phy addr 0x%x fw not ready (0x%04x), deferring hw init to Linux PHY driver\n",
+++					phy_addr, fw_id);
+++				continue;
+++			}
++ 			/*set auto neg of aq*/
++ 			rv = hsl_phy_modify_mmd(dev_id, phy_addr, A_TRUE,
++ 				AQUANTIA_MMD_PHY_XS_REGISTERS, AQUANTIA_PHY_XS_USX_TRANSMIT,
++@@ -1460,7 +1469,7 @@
++ 	aquantia_phy_api_ops->phy_local_loopback_get = aquantia_phy_get_local_loopback;
++ 	aquantia_phy_api_ops->phy_remote_loopback_set = aquantia_phy_set_remote_loopback;
++ 	aquantia_phy_api_ops->phy_remote_loopback_get = aquantia_phy_get_remote_loopback;
++-	aquantia_phy_api_ops->phy_reset = qcaphy_c45_sw_reset;
+++	aquantia_phy_api_ops->phy_reset = NULL;
++ 	aquantia_phy_api_ops->phy_wol_status_set = aquantia_phy_set_wol_status;
++ 	aquantia_phy_api_ops->phy_wol_status_get = aquantia_phy_get_wol_status;
++ 	aquantia_phy_api_ops->phy_magic_frame_mac_get = aquantia_phy_get_magic_frame_mac;

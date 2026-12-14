@@ -282,3 +282,18 @@ flowchart TD
     D --> F["Apply Patch 0008: package-mode, dp1..dp4, switch_mac_mode -> PSGMII"]
     F --> V["Verified Dual-Slot Flash (mtd13 == mtd15) + 948.5 Mbps L2 Switch Throughput"]
 ```
+
+---
+
+### Issue 19: `qca-ssdk` Boot MDIO Collision & Unsafe C45 Soft-Reset + Watchdog Hardening (`Patches 0007 v3 & 0009`)
+
+* **Severity:** **CRITICAL** (Repeated Permanent 5GbE `wan` Outages Across Reboots & Power Cycles).
+* **Symptom:** `wan` (`AQR114C-B0`) dropped dead (`1e:0x0020=0x0000`, `1e:0x0000=0x8000`, `1e:0xc886=0x0000`) and power cycles failed to restore the port consistently.
+* **Root Cause:**
+  1. **Live image lacked Patch `0007` (`0986`):** The Nov 26 Slot 2 rebuild (`c4a7d0f8...`) shipped `aquantia.ko` (`40,792` B, `2afede68...`) without the `0986` firmware watchdog.
+  2. **`qca-ssdk` boot MDIO collision & `qcaphy_c45_sw_reset`:** Disassembly of `qca-ssdk.ko` (`3efd2a51...`) proved `aquantia_phy_hw_init()` executed mid-upload (~22 s into boot while Linux streamed `AQR114C.cld`), and `aquantia_phy_api_ops_init()` set `phy_reset = qcaphy_c45_sw_reset` (`30:0x0000 |= 0x8000`), which wipes volatile PHY RAM firmware.
+  3. **Watchdog lacked GPIO reset & gave up after 5 fails:** Patch `0007` originally used only soft NVR reset (`30:0x2680=1`) and permanently latched `fw_reload_disabled = true`.
+* **Permanent Fixes (`patches/0007-...` SHA-256 `2b82a528...` + `patches/0009-...` SHA-256 `08de5249...`):**
+  1. **`0986` Hardening (`aquantia.h`, `aquantia_firmware.c`, `aquantia_main.c`):** Added `phy_device_reset(phydev, 1/0)` GPIO 77 hard-reset fallback on soft-reset/reload failure and `attempt >= 2`, removed `fw_reload_disabled` so failed reloads keep retrying every `300 s` until `60 s` of healthy heartbeat resets backoff to `0`.
+  2. **`qca-ssdk` `003` (`src/hsl/phy/aquantia_phy.c`):** Skips `aquantia_phy_hw_init()` when `30:0x0020` is `0x0000`/`0xffff` (`deferring hw init to Linux PHY driver`) and sets `aquantia_phy_api_ops->phy_reset = NULL`.
+* **Verification (2026-12-14, Slot 1 `boot_part=1`, `r0+34923-92a2d10414`):** Binary gate passed; boot `dmesg` showed `[22.116929]` SSDK init deferred cleanly; injected wipe (`phytool write wan/8:0x1e/0x0000 0x8000`) auto-healed in `24.7 s` (`[117.284039]` -> `[141.960296]`); live physical test came up at `2500Mb/s Full` (`4:c441=0x0008`, `1e:c430=0xc06f`, `1e:c886=0x0172`, `1e:c820=0x4af0` / `74.94 °C`). See [AQR114C_ROOT_CAUSE_AND_FIX_20261214.md](./AQR114C_ROOT_CAUSE_AND_FIX_20261214.md).
